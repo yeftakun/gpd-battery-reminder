@@ -1,0 +1,79 @@
+# =========================
+# .NET / Visual Studio
+# =========================
+
+## Build results
+bin/
+obj/
+[Bb]in/
+[Oo]bj/
+
+## Visual Studio files
+.vs/
+*.user
+*.suo
+*.userosscache
+*.userprefs
+*.rsuser
+*.sln.docstates
+
+## Rider / JetBrains
+.idea/
+*.sln.iml
+
+## VS Code
+.vscode/
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+
+## NuGet
+# packages/         # (jarang dipakai di SDK-style, biasanya tidak ada)
+*.nupkg
+*.snupkg
+.nuget/
+# NuGet config boleh Anda commit kalau memang dibutuhkan
+# NuGet.Config
+
+## Logs
+*.log
+
+## OS junk
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+
+## Temp / backup
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+
+## Publish output (kalau Anda pernah publish)
+publish/
+PublishProfiles/
+*.pubxml.user
+
+## Test results
+TestResults/
+
+## Coverage
+coverage/
+*.coverage
+*.coveragexml
+
+## Crash dumps
+*.dmp
+*.dump
+
+# =========================
+# Optional: local app data / settings
+# (Jika nanti Anda menyimpan config di file lokal, masukkan di sini)
+# =========================
+# *.json
+# settings.local.json
+
