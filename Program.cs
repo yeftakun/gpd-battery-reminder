@@ -1,9 +1,21 @@
 using System;
 using System.Drawing;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+
+// Gaming Input
 using Windows.Gaming.Input;
+
+// Battery status enum (Discharging/Charging/Idle/NotPresent)
 using Windows.System.Power;
+
+// BLE (Opsi C) + Diagnostics
+using Windows.Devices.Bluetooth;
+using Windows.Devices.Bluetooth.GenericAttributeProfile;
+using Windows.Devices.Enumeration;
+using Windows.Storage.Streams;
 
 internal static class Program
 {
@@ -26,19 +38,32 @@ internal sealed class TrayAppContext : ApplicationContext
         LowBatThresholdPercent = 20
     };
 
-    // Anti-spam state
+    private readonly SynchronizationContext _ui;
+
+    // Anti-spam low battery
     private bool _lowBatNotified = false;
+
+    // Connect/disconnect notify
+    private int _lastPadCount = 0;
+    private bool _suppressConnectOnStartup = true;
+
+    // BLE fallback cache (agar tidak scan tiap tick)
+    private string? _bleDeviceIdCache = null;
+    private DateTime _lastBleScanUtc = DateTime.MinValue;
+
+    // Sesuaikan filter ini jika nama device Anda berbeda
+    private static readonly string[] BleNameHints = new[] { "gamesir", "nova" };
 
     public TrayAppContext()
     {
-        // Menu klik kanan
-        var menu = new ContextMenuStrip();
+        _ui = SynchronizationContext.Current ?? new SynchronizationContext();
 
+        var menu = new ContextMenuStrip();
         menu.Items.Add("Advance...", null, (_, __) => OpenAdvanceDialog());
+        menu.Items.Add("Diagnostics...", null, async (_, __) => await ShowDiagnosticsAsync());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, __) => ExitApp());
 
-        // Tray icon
         _tray = new NotifyIcon
         {
             Icon = SystemIcons.Information,
@@ -47,30 +72,74 @@ internal sealed class TrayAppContext : ApplicationContext
             Text = "Nova Lite Battery"
         };
 
-        // Polling loop (jalan terus)
-        _timer = new System.Windows.Forms.Timer { Interval = 5000 }; // 5 detik
+        Gamepad.GamepadAdded += OnGamepadAdded;
+        Gamepad.GamepadRemoved += OnGamepadRemoved;
+
+        _lastPadCount = Gamepad.Gamepads.Count;
+
+        // Setelah beberapa detik, izinkan notifikasi connect (agar tidak muncul di startup)
+        var startupUnmute = new System.Windows.Forms.Timer { Interval = 3000 };
+        startupUnmute.Tick += (_, __) =>
+        {
+            _suppressConnectOnStartup = false;
+            startupUnmute.Stop();
+            startupUnmute.Dispose();
+        };
+        startupUnmute.Start();
+
+        _timer = new System.Windows.Forms.Timer { Interval = 5000 };
         _timer.Tick += async (_, __) => await UpdateBatteryAsync();
         _timer.Start();
 
         _ = UpdateBatteryAsync();
     }
 
+    private void RunOnUi(Action action) => _ui.Post(_ => action(), null);
+
+    private void OnGamepadAdded(object? sender, Gamepad pad)
+    {
+        _lastPadCount = Gamepad.Gamepads.Count;
+        if (_suppressConnectOnStartup) return;
+
+        RunOnUi(() =>
+        {
+            _tray.ShowBalloonTip(
+                3500,
+                "Gamepad Connected",
+                $"A gamepad has been connected. Total: {_lastPadCount}",
+                ToolTipIcon.Info
+            );
+        });
+    }
+
+    private void OnGamepadRemoved(object? sender, Gamepad pad)
+    {
+        _lastPadCount = Gamepad.Gamepads.Count;
+        _lowBatNotified = false;
+
+        RunOnUi(() =>
+        {
+            _tray.ShowBalloonTip(
+                3500,
+                "Gamepad Disconnected",
+                $"A gamepad has been disconnected. Total: {_lastPadCount}",
+                ToolTipIcon.Warning
+            );
+        });
+    }
+
     private void OpenAdvanceDialog()
     {
-        // Pause polling sebentar saat dialog terbuka (opsional, tapi rapi)
         _timer.Stop();
 
         using var dlg = new AdvanceForm(_settings);
         var result = dlg.ShowDialog();
 
-        // Jika Apply (OK), settings sudah ter-update oleh dialog
         if (result == DialogResult.OK)
         {
-            // Reset anti-spam jika reminder dimatikan
             if (!_settings.LowBatReminderEnabled)
                 _lowBatNotified = false;
 
-            // Update cepat setelah apply
             _ = UpdateBatteryAsync();
         }
 
@@ -81,94 +150,326 @@ internal sealed class TrayAppContext : ApplicationContext
     {
         try
         {
-            var pads = Gamepad.Gamepads;
-            if (pads.Count == 0)
+            // 1) Utama: Windows.Gaming.Input
+            var primary = TryReadBatteryFromGamingInput();
+
+            if (primary.HasValue)
             {
-                SetTrayText("No gamepad detected");
-                _lowBatNotified = false; // reset state kalau device lepas
+                var (pct, status, sourceLabel) = primary.Value;
+                SetTrayText($"{pct:0}% • {status} • {sourceLabel}");
+                HandleLowBatteryReminder(pct, status);
                 return;
             }
 
-            var pad = pads[0];
+            // 2) Fallback: BLE Battery Service (Opsi C)
+            var blePct = await TryReadBatteryPercentFromBleAsync();
+            if (blePct.HasValue)
+            {
+                SetTrayText($"{blePct.Value}% • BLE");
+                HandleLowBatteryReminder(blePct.Value, status: null); // status tidak diketahui di BLE
+                return;
+            }
+
+            SetTrayText("Battery N/A");
+            _lowBatNotified = false;
+        }
+        catch
+        {
+            SetTrayText("Battery N/A");
+        }
+    }
+
+    /// <summary>
+    /// Return (pct, status, label) jika tersedia.
+    /// Jika tidak tersedia / throw / N/A -> null
+    /// </summary>
+    private (double pct, BatteryStatus status, string label)? TryReadBatteryFromGamingInput()
+    {
+        var pads = Gamepad.Gamepads;
+        if (pads.Count == 0) return null;
+
+        var pad = pads[0];
+
+        try
+        {
             var report = pad.TryGetBatteryReport();
 
+            var status = report.Status;
             var full = report.FullChargeCapacityInMilliwattHours;
             var remaining = report.RemainingCapacityInMilliwattHours;
-            var status = report.Status; // Discharging, Charging, Idle, NotPresent
 
             if (full.HasValue && remaining.HasValue && full.Value > 0)
             {
                 var pct = (double)remaining.Value / full.Value * 100.0;
                 pct = Math.Max(0, Math.Min(100, pct));
-
-                SetTrayText($"{pct:0}% • {status}");
-
-                // Low battery reminder logic
-                HandleLowBatteryReminder(pct, status);
+                return (pct, status, "GamingInput");
             }
-            else
-            {
-                SetTrayText($"Battery N/A • {status}");
-                // Jika tidak ada info baterai, jangan spam notif
-                _lowBatNotified = false;
-            }
+
+            return null;
         }
         catch
         {
-            SetTrayText("Error reading battery");
-            // Jangan crash; tetap jalan
+            return null;
         }
-
-        await Task.CompletedTask;
     }
 
-    private void HandleLowBatteryReminder(double pct, BatteryStatus status)
+    /// <summary>
+    /// BLE Battery Service fallback: membaca BatteryLevel (0-100).
+    /// Bekerja hanya jika device benar-benar expose GATT Battery Service.
+    /// </summary>
+    private async Task<int?> TryReadBatteryPercentFromBleAsync()
+    {
+        try
+        {
+            bool canRescan = (DateTime.UtcNow - _lastBleScanUtc) > TimeSpan.FromSeconds(60);
+
+            // 1) coba cache dulu
+            if (!string.IsNullOrWhiteSpace(_bleDeviceIdCache))
+            {
+                var pct = await ReadBatteryLevelFromBleDeviceIdAsync(_bleDeviceIdCache);
+                if (pct.HasValue) return pct;
+
+                _bleDeviceIdCache = null;
+            }
+
+            // 2) scan kalau boleh
+            if (!canRescan) return null;
+
+            _lastBleScanUtc = DateTime.UtcNow;
+
+            var devices = await DeviceInformation.FindAllAsync(BluetoothLEDevice.GetDeviceSelector());
+            foreach (var di in devices)
+            {
+                var name = di.Name ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(name)) continue;
+
+                bool match = false;
+                foreach (var hint in BleNameHints)
+                {
+                    if (name.Contains(hint, StringComparison.OrdinalIgnoreCase))
+                    {
+                        match = true;
+                        break;
+                    }
+                }
+                if (!match) continue;
+
+                var pct = await ReadBatteryLevelFromBleDeviceIdAsync(di.Id);
+                if (pct.HasValue)
+                {
+                    _bleDeviceIdCache = di.Id;
+                    return pct;
+                }
+            }
+
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<int?> ReadBatteryLevelFromBleDeviceIdAsync(string deviceId)
+    {
+        BluetoothLEDevice? ble = null;
+        GattDeviceService? batteryService = null;
+
+        try
+        {
+            ble = await BluetoothLEDevice.FromIdAsync(deviceId);
+            if (ble == null) return null;
+
+            // Battery Service UUID (SIG-defined)
+            var svcResult = await ble.GetGattServicesForUuidAsync(GattServiceUuids.Battery, BluetoothCacheMode.Uncached);
+            if (svcResult.Status != GattCommunicationStatus.Success || svcResult.Services.Count == 0)
+                return null;
+
+            batteryService = svcResult.Services[0];
+
+            // Battery Level Characteristic UUID (SIG-defined)
+            var chResult = await batteryService.GetCharacteristicsForUuidAsync(GattCharacteristicUuids.BatteryLevel, BluetoothCacheMode.Uncached);
+            if (chResult.Status != GattCommunicationStatus.Success || chResult.Characteristics.Count == 0)
+                return null;
+
+            var ch = chResult.Characteristics[0];
+
+            var read = await ch.ReadValueAsync(BluetoothCacheMode.Uncached);
+            if (read.Status != GattCommunicationStatus.Success || read.Value == null)
+                return null;
+
+            // BatteryLevel characteristic: 1 byte (0..100)
+            var reader = DataReader.FromBuffer(read.Value);
+            byte level = reader.ReadByte();
+
+            int pct = Math.Clamp((int)level, 0, 100);
+            return pct;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            batteryService?.Dispose();
+            ble?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Diagnostics: membuktikan apakah BatteryReport / BLE Battery Service tersedia
+    /// </summary>
+    private async Task ShowDiagnosticsAsync()
+    {
+        try
+        {
+            var sb = new StringBuilder();
+
+            sb.AppendLine("== Windows.Gaming.Input ==");
+            sb.AppendLine($"Gamepads.Count: {Gamepad.Gamepads.Count}");
+            if (Gamepad.Gamepads.Count > 0)
+            {
+                try
+                {
+                    var r = Gamepad.Gamepads[0].TryGetBatteryReport();
+                    sb.AppendLine($"BatteryReport.Status: {r.Status}");
+                    sb.AppendLine($"Full(mWh): {r.FullChargeCapacityInMilliwattHours?.ToString() ?? "null"}");
+                    sb.AppendLine($"Remaining(mWh): {r.RemainingCapacityInMilliwattHours?.ToString() ?? "null"}");
+                }
+                catch (Exception ex)
+                {
+                    sb.AppendLine($"TryGetBatteryReport threw: {ex.GetType().Name} (0x{ex.HResult:X8})");
+                    sb.AppendLine(ex.Message);
+                }
+            }
+
+            sb.AppendLine();
+            sb.AppendLine("== BLE (Battery Service 0x180F) ==");
+
+            var bleDevices = await DeviceInformation.FindAllAsync(BluetoothLEDevice.GetDeviceSelector());
+            sb.AppendLine($"BLE devices found: {bleDevices.Count}");
+
+            int shown = 0;
+
+            foreach (var di in bleDevices)
+            {
+                var name = string.IsNullOrWhiteSpace(di.Name) ? "(no name)" : di.Name;
+
+                BluetoothLEDevice? ble = null;
+                GattDeviceService? svc = null;
+
+                try
+                {
+                    ble = await BluetoothLEDevice.FromIdAsync(di.Id);
+                    if (ble == null) continue;
+
+                    var svcResult = await ble.GetGattServicesForUuidAsync(GattServiceUuids.Battery, BluetoothCacheMode.Uncached);
+
+                    if (svcResult.Status != GattCommunicationStatus.Success || svcResult.Services.Count == 0)
+                        continue; // tidak punya Battery service
+
+                    svc = svcResult.Services[0];
+
+                    var chResult = await svc.GetCharacteristicsForUuidAsync(GattCharacteristicUuids.BatteryLevel, BluetoothCacheMode.Uncached);
+                    if (chResult.Status != GattCommunicationStatus.Success || chResult.Characteristics.Count == 0)
+                    {
+                        sb.AppendLine($"- {name}: Has Battery svc, but BatteryLevel char missing (Status={chResult.Status})");
+                        shown++;
+                        continue;
+                    }
+
+                    var ch = chResult.Characteristics[0];
+                    var read = await ch.ReadValueAsync(BluetoothCacheMode.Uncached);
+
+                    if (read.Status == GattCommunicationStatus.Success && read.Value != null)
+                    {
+                        var reader = DataReader.FromBuffer(read.Value);
+                        byte level = reader.ReadByte();
+                        sb.AppendLine($"- {name}: BatteryLevel={level}% (OK)");
+                    }
+                    else
+                    {
+                        sb.AppendLine($"- {name}: BatteryLevel read failed (Status={read.Status})");
+                    }
+
+                    shown++;
+                }
+                catch (Exception ex)
+                {
+                    sb.AppendLine($"- {name}: Exception {ex.GetType().Name} (0x{ex.HResult:X8}) {ex.Message}");
+                    shown++;
+                }
+                finally
+                {
+                    svc?.Dispose();
+                    ble?.Dispose();
+                }
+
+                if (shown >= 12) break;
+            }
+
+            if (shown == 0)
+            {
+                sb.AppendLine("No BLE device with standard Battery Service (0x180F) was found/readable.");
+                sb.AppendLine("This usually means the controller does NOT expose standard BLE battery to Windows.");
+            }
+
+            MessageBox.Show(sb.ToString(), "Diagnostics", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "Diagnostics Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    /// <summary>
+    /// Jika status null (BLE), reminder tetap bisa berdasar persen saja.
+    /// </summary>
+    private void HandleLowBatteryReminder(double pct, BatteryStatus? status)
     {
         if (!_settings.LowBatReminderEnabled)
             return;
 
-        // Hanya ingatkan saat discharging
-        if (status != BatteryStatus.Discharging)
+        // Jika status diketahui, hanya ingatkan saat discharging
+        if (status.HasValue && status.Value != BatteryStatus.Discharging)
         {
-            // Saat charging/idle, reset supaya bisa ingatkan lagi di sesi berikutnya
             _lowBatNotified = false;
             return;
         }
 
         int threshold = _settings.LowBatThresholdPercent;
 
-        // Trigger sekali saat <= threshold
         if (!_lowBatNotified && pct <= threshold)
         {
             _lowBatNotified = true;
 
-            _tray.ShowBalloonTip(
-                timeout: 4000,
-                tipTitle: "Gamepad: Low Battery",
-                tipText: $"Battery is {pct:0}% (threshold {threshold}%).",
-                tipIcon: ToolTipIcon.Warning
-            );
+            RunOnUi(() =>
+            {
+                _tray.ShowBalloonTip(
+                    4000,
+                    "Gamepad: Low Battery",
+                    $"Battery is {pct:0}% (threshold {threshold}%).",
+                    ToolTipIcon.Warning
+                );
+            });
         }
 
-        // Reset notifikasi jika baterai sudah naik lagi cukup jauh (anti-spam / hysteresis)
-        // Misal threshold 20%, reset saat > 25%
         if (_lowBatNotified && pct > threshold + 5)
-        {
             _lowBatNotified = false;
-        }
     }
 
     private void SetTrayText(string text)
     {
-        // NotifyIcon.Text dibatasi (umumnya 63 karakter)
         const int maxLen = 63;
         if (text.Length > maxLen) text = text.Substring(0, maxLen);
-
-        _tray.Text = text;
+        RunOnUi(() => _tray.Text = text);
     }
 
     private void ExitApp()
     {
+        Gamepad.GamepadAdded -= OnGamepadAdded;
+        Gamepad.GamepadRemoved -= OnGamepadRemoved;
+
         _timer.Stop();
         _timer.Dispose();
 
@@ -264,12 +565,10 @@ internal sealed class AdvanceForm : Form
         Controls.Add(_btnApply);
         Controls.Add(btnCancel);
 
-        // Load settings into UI
         _chkLowBat.Checked = _settings.LowBatReminderEnabled;
         _numThreshold.Value = Clamp(_settings.LowBatThresholdPercent, 1, 100);
         _numThreshold.Enabled = _chkLowBat.Checked;
 
-        // Enter = Apply, Esc = Cancel
         AcceptButton = _btnApply;
         CancelButton = btnCancel;
     }
